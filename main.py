@@ -24,12 +24,12 @@ COMMENT_UPLOAD_WAIT_MS = 8000
 COMMENT_POST_WAIT_MS = 8000
 SETTINGS_FILE = ".facebook_post_settings.json"
 COMMENT_GROUPS = (
-    "FC Online - Chia Sẻ Giờ RESET Giá Cầu Thủ",
-    "FC ONLINE - FO4 Cộng Đồng Giao Lưu FC Online Việt Nam",
-    "TTCN FC Online - Joyce9999 - Xmen Club",
-    "FC ONLINE - Chia Sẻ Giờ Reset - Mua Bán Trao Đổi",
-    "FC Online - Hội Chợ Giao Lưu Và Trao Đổi FC Online Việt Nam",
-    "FC ONLINE FO4 GARENA VIỆT NAM",
+    ("FC Online - Chia Sẻ Giờ RESET Giá Cầu Thủ", "https://www.facebook.com/groups/fco.congdongmuabanaccvacauthu"),
+    ("FC ONLINE - FO4 Cộng Đồng Giao Lưu FC Online Việt Nam", "https://www.facebook.com/groups/781097033387394"),
+    ("TTCN FC Online - Joyce9999 - Xmen Club", "https://www.facebook.com/groups/joyce9999fconline"),
+    ("FC ONLINE - Chia Sẻ Giờ Reset - Mua Bán Trao Đổi", "https://www.facebook.com/groups/fconlinevn"),
+    ("FC Online - Hội Chợ Giao Lưu Và Trao Đổi FC Online Việt Nam", "https://www.facebook.com/groups/1220316721441167"),
+    ("FC ONLINE FO4 GARENA VIỆT NAM", "https://www.facebook.com/groups/congdongfconlinevn"),
 )
 DEFAULT_GROUPS = (
     "TTCN FC Online - Joyce9999 - Xmen Club",
@@ -51,7 +51,7 @@ PRIMARY_GROUP_URL = "https://www.facebook.com/groups/joyce9999fconline"
 SECONDARY_PRIMARY_GROUP_NAME = "FCO - Mua Bán Acc FC Online Vietnam"
 SECONDARY_PRIMARY_GROUP_URL = "https://www.facebook.com/groups/easports.fconline.muabanvatraodoiaccfco/"
 SECONDARY_SHARE_GROUPS = (
-    "FC Online - Hội Săn +11 +12 +13♦ VIP",
+    "SHOP NGUYỄN HỮU DỰ",
     "FC Online - Đặng Ngọc Mại FCO",
     "FC ONLINE - GIAO LƯU ĐỘI HÌNH VÀ TRẢI NGHIỆM CẦU THỦ",
     "FC Online - Đại Bùi FCO",
@@ -342,43 +342,21 @@ class FacebookPostApp:
             await page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
             await self._wait_for_login(page)
             await self._dismiss_optional_dialogs(page)
-            for index, group in enumerate(COMMENT_GROUPS, start=1):
-                self._set_status(f"Đang comment ảnh vào group {index}/{len(COMMENT_GROUPS)}: {group}")
-                await self._open_recent_group(page, group)
+            for index, (group_name, group_url) in enumerate(COMMENT_GROUPS, start=1):
+                self._set_status(f"Đang comment ảnh vào group {index}/{len(COMMENT_GROUPS)}: {group_name}")
+                await self._open_comment_group(page, group_name, group_url)
                 await self._open_my_group_posts(page)
                 await self._comment_image_on_latest_post(page, comment_image)
             Path(comment_image).unlink()
             self._set_status(f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài.")
             self.root.after(0, self._finish_commenting)
 
-    async def _open_recent_group(self, page: Page, group_name: str) -> None:
-        """Open a group from Facebook's signed-in account 'Recent' search list."""
-        await page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
-        await page.wait_for_timeout(1200)
-        search = page.locator(
-            'input[placeholder="Tìm kiếm trên Facebook"], input[placeholder="Search Facebook"]'
-        ).first
-        await search.wait_for(state="visible", timeout=30000)
-        await search.click(timeout=10000)
-        await page.wait_for_timeout(700)
-
-        # The visible recent-list title can be shortened.  Use the distinctive
-        # part after the first dash, never a generic prefix such as "FC Online".
-        distinctive_name = group_name.split(" - ", maxsplit=1)[-1]
-        candidates = (
-            page.get_by_text(group_name, exact=True).last,
-            page.get_by_text(re.compile(re.escape(distinctive_name), re.I)).last,
-        )
-        for candidate in candidates:
-            if await candidate.is_visible():
-                await candidate.click(timeout=10000)
-                await page.wait_for_timeout(1800)
-                if "/groups/" in page.url.lower():
-                    return
-        raise RuntimeError(
-            f"Không thấy group '{group_name}' trong danh sách Mới đây của ô tìm kiếm Facebook. "
-            "Hãy mở group đó thủ công một lần để nó xuất hiện trong danh sách này."
-        )
+    async def _open_comment_group(self, page: Page, group_name: str, group_url: str) -> None:
+        """Open the exact comment target without relying on Facebook search."""
+        await page.goto(group_url, wait_until="domcontentloaded")
+        await page.wait_for_timeout(1800)
+        if "/groups/" not in page.url.lower():
+            raise RuntimeError(f"Chưa vào được group comment '{group_name}'. URL hiện tại: {page.url}")
 
     async def _open_my_group_posts(self, page: Page) -> None:
         """Open the same 'group posts' view reached by clicking the signed-in profile."""
