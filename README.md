@@ -16,17 +16,17 @@ Chế độ `--comment` không đăng bài mới và tự bắt đầu luồng c
 C:\Users\TEN_USER\Dropbox\Comment\
 ```
 
-Tool lấy ảnh đầu tiên theo tên file (`.jpg`, `.jpeg`, `.png`, `.webp`) và copy ảnh vào clipboard trước khi dán bằng `Ctrl+V` vào ô comment. Tool chờ 8 giây upload và 8 giây sau khi gửi comment. Khi chạy xong cả 6 group không lỗi, ảnh đã dùng sẽ bị xóa khỏi folder `Comment`.
+Tool lấy ảnh đầu tiên theo tên file (`.jpg`, `.jpeg`, `.png`, `.webp`) và copy ảnh vào clipboard trước khi dán bằng `Ctrl+V` vào ô comment. Tool chỉ gửi khi ảnh đã hiện trong ô comment, gửi lại nếu comment vẫn nằm trong ô, và thử lại một lần các group bị lỗi. Mỗi lần chạy dùng một ảnh mới: ảnh đã lên ít nhất một group sẽ bị xóa khỏi folder `Comment`, và nếu còn group lỗi thì tool liệt kê tên các group đó.
 
-Tool local trên Windows để tạo một bài Facebook gồm ảnh, caption và tối đa 10 group thông qua luồng **Thêm nhóm**.
+Tool local trên Windows để tạo cùng một bài Facebook trong 2 lượt đăng: trước tiên vào group TTCN Joyce bằng URL trực tiếp cùng 9 group phụ đã chọn trên giao diện; tiếp theo vào group `FCO - Mua Bán Acc FC Online Vietnam` bằng URL trực tiếp cùng 9 group phụ đã cấu hình.
 
 ## Tính năng
 
 - Tự đọc ảnh từ folder Dropbox đã chọn.
 - Cho phép từ 1 đến tối đa 80 ảnh cho mỗi bài.
 - Tự mở Chrome và dùng profile đăng nhập riêng của tool.
-- Mở group chính trước khi tạo bài.
-- Chọn thêm 9 group phụ trong popup **Thêm nhóm**.
+- Mở trực tiếp URL của từng group chính, không tìm group qua Facebook Search.
+- Đăng TTCN Joyce trước, sau đó đăng group chính thứ hai và các group phụ tương ứng qua popup **Thêm nhóm**.
 - Nhập caption mặc định: `Tặng ae ít đồ cổ sưu tầm 💥💥`.
 - Chờ Facebook xử lý xong ảnh và kiểm tra caption trước khi báo hoàn tất.
 - Tự bắt đầu luồng đăng sau khi chạy app, không cần bấm nút mở Facebook.
@@ -87,7 +87,7 @@ App sẽ tự nạp folder Dropbox đã lưu và bắt đầu luồng đăng. L�
 Nếu chưa chọn folder hoặc đổi máy:
 
 1. Chạy `python main.py`.
-2. Bấm **Chọn folder Dropbox**.
+2. Bấm **Đổi folder**.
 3. Chọn folder Dropbox cá nhân `FConline`.
 4. Đảm bảo Dropbox đã đồng bộ ảnh về laptop trước khi chạy đăng bài.
 
@@ -122,6 +122,8 @@ images\\
 
 ## Lưu ý
 
+- Nếu lần chạy trước dừng giữa chừng, tool hỏi có bỏ qua các group đã gửi không để tránh đăng trùng. Tiến độ lưu trong `.facebook_post_progress.json`.
+- Khi có lỗi, Chrome được giữ mở để kiểm tra. Đóng cửa sổ Chrome đó trước khi chạy lại.
 - Facebook có thể yêu cầu đăng nhập, 2FA, CAPTCHA hoặc checkpoint.
 - Tool không vượt qua các bước xác minh của Facebook.
 - Với nhiều ảnh, quá trình upload và xử lý có thể lâu; không đóng Chrome khi đang đăng.

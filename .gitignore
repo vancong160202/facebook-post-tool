@@ -4,3 +4,5 @@ __pycache__/
 chrome-profile/
 .facebook_post_settings.json
 .pytest_cache/
+.facebook_post_progress.json
+images/
