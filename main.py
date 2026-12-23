@@ -7,15 +7,17 @@ import re
 import subprocess
 import sys
 import threading
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Callable
+from typing import AsyncIterator, Callable, Coroutine
 from tkinter import END, Listbox, StringVar, Text, Tk, filedialog, messagebox
 from tkinter import ttk
 
-from playwright.async_api import BrowserContext, Page, async_playwright
+from playwright.async_api import Locator, Page, async_playwright
 
 
-GROUP_COUNT = 10
+APP_DIR = Path(__file__).resolve().parent
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
 MAX_IMAGES = 100
 POST_IMAGE_LIMIT = 80
 AUTO_START_POSTING = True
@@ -67,6 +69,7 @@ COMMENT_STATE_JS = """(editor, text) => {
 SETTINGS_FILE = ".facebook_post_settings.json"
 PROGRESS_FILE = ".facebook_post_progress.json"
 POSTING_TIMEOUT_SECONDS = 30 * 60
+POSTING_QUIET_SECONDS = 5
 COMMENT_GROUPS = (
     ("FC Online - Chia Sẻ Giờ RESET Giá Cầu Thủ", "https://www.facebook.com/groups/fco.congdongmuabanaccvacauthu"),
     ("FC ONLINE - FO4 Cộng Đồng Giao Lưu FC Online Việt Nam", "https://www.facebook.com/groups/781097033387394"),
@@ -116,6 +119,14 @@ BLUE = "#1457d9"
 BLUE_DARK = "#0f45ad"
 
 
+def images_in(folder: Path) -> list[Path]:
+    """Images directly inside a folder, by file name; empty if it does not exist."""
+    if not folder.is_dir():
+        return []
+    images = (path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS)
+    return sorted(images, key=lambda path: path.name.casefold())
+
+
 class ActivityBar(ttk.Progressbar):
     """Moving bar while the tool works, empty bar while it is idle."""
 
@@ -136,8 +147,8 @@ class FacebookPostApp:
 
         self.image_paths: list[str] = []
         self.busy = False
-        self.progress_path = Path(__file__).resolve().parent / PROGRESS_FILE
-        self.settings_path = Path(__file__).resolve().parent / SETTINGS_FILE
+        self.progress_path = APP_DIR / PROGRESS_FILE
+        self.settings_path = APP_DIR / SETTINGS_FILE
         self.image_folder = self._load_saved_image_folder()
         self.group_vars = [StringVar(value=group) for group in DEFAULT_GROUPS]
         self.status_var = StringVar(value="Sẵn sàng")
@@ -284,13 +295,8 @@ class FacebookPostApp:
     def load_project_images(self) -> None:
         folder = self.image_folder
         if not folder.exists():
-            folder = Path(__file__).resolve().parent / PROJECT_IMAGE_FOLDER
-        image_extensions = {".jpg", ".jpeg", ".png", ".webp"}
-        available_images = {
-            path.name.casefold(): path
-            for path in folder.iterdir()
-            if path.is_file() and path.suffix.lower() in image_extensions
-        }
+            folder = APP_DIR / PROJECT_IMAGE_FOLDER
+        available_images = {path.name.casefold(): path for path in images_in(folder)}
         order_file = folder / "order.txt"
         ordered_paths: list[Path] = []
         listed_names: set[str] = set()
@@ -304,22 +310,26 @@ class FacebookPostApp:
                     ordered_paths.append(available_images[key])
                     listed_names.add(key)
 
-        remaining_paths = sorted(
-            (path for key, path in available_images.items() if key not in listed_names),
-            key=lambda path: path.name.casefold(),
-        )
-        image_paths = ordered_paths + remaining_paths
+        image_paths = ordered_paths + [path for key, path in available_images.items() if key not in listed_names]
         if len(image_paths) > MAX_IMAGES:
             messagebox.showerror(
                 "Quá nhiều ảnh",
                 f"Folder đang có {len(image_paths)} ảnh. Facebook chỉ cho tối đa {MAX_IMAGES} ảnh mỗi bài.",
             )
-            return
+            image_paths = []
         self.image_paths = [str(path) for path in image_paths[:POST_IMAGE_LIMIT]]
         self.image_list.delete(0, END)
         self.image_list.insert(END, *(f"  {Path(path).name}" for path in self.image_paths))
         self.folder_var.set(str(folder))
-        self.image_count_var.set(f"{len(self.image_paths)} ảnh sẽ đăng, tối đa {POST_IMAGE_LIMIT}" if self.image_paths else "Folder chưa có ảnh")
+        self.image_count_var.set(self._image_count_text(len(image_paths)))
+
+    @staticmethod
+    def _image_count_text(found: int) -> str:
+        if not found:
+            return "Không có ảnh để đăng"
+        if found > POST_IMAGE_LIMIT:
+            return f"{POST_IMAGE_LIMIT} ảnh đầu sẽ đăng, bỏ lại {found - POST_IMAGE_LIMIT} ảnh cuối"
+        return f"{found} ảnh sẽ đăng, tối đa {POST_IMAGE_LIMIT}"
 
     def choose_dropbox_folder(self) -> None:
         folder = filedialog.askdirectory(title="Chọn folder ảnh Dropbox đã đồng bộ trên laptop")
@@ -336,10 +346,10 @@ class FacebookPostApp:
         if self.settings_path.exists():
             try:
                 settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
-                saved_folder = Path(settings.get("image_folder", ""))
-                if saved_folder.exists():
-                    return saved_folder
-            except (OSError, TypeError, ValueError):
+                saved_folder = settings["image_folder"]
+                if saved_folder and Path(saved_folder).is_dir():
+                    return Path(saved_folder)
+            except (OSError, TypeError, ValueError, KeyError):
                 pass
 
         for candidate in (
@@ -350,7 +360,7 @@ class FacebookPostApp:
         ):
             if candidate.exists():
                 return candidate
-        return Path(__file__).resolve().parent / PROJECT_IMAGE_FOLDER
+        return APP_DIR / PROJECT_IMAGE_FOLDER
 
     def _load_progress(self) -> dict:
         try:
@@ -419,10 +429,7 @@ class FacebookPostApp:
             self.status_var.set("Đã dừng theo yêu cầu.")
             return
 
-        self.busy = True
-        self.progress.start(10)
-        self.status_var.set("Đang mở Chrome...")
-        threading.Thread(target=self._run_browser, args=(caption, groups, signature, done), daemon=True).start()
+        self._run_in_background(self._post_to_facebook(caption, groups, signature, done))
 
     def start_commenting(self) -> None:
         """Run manually after the main posts have had time to appear in each group."""
@@ -436,57 +443,36 @@ class FacebookPostApp:
             )
             return
 
-        self.busy = True
-        self.progress.start(10)
-        self.status_var.set("Đang mở Chrome để comment ảnh...")
-        threading.Thread(
-            target=self._run_commenter,
-            args=(str(comment_image),),
-            daemon=True,
-        ).start()
+        self._run_in_background(self._comment_on_existing_posts(str(comment_image)))
 
     def _comment_image_path(self) -> Path | None:
-        folder = self._comment_folder()
-        if not folder.is_dir():
-            return None
-        image_extensions = {".jpg", ".jpeg", ".png", ".webp"}
-        images = sorted(
-            (path for path in folder.iterdir() if path.is_file() and path.suffix.lower() in image_extensions),
-            key=lambda path: path.name.casefold(),
-        )
+        images = images_in(self._comment_folder())
         return images[0] if images else None
 
     def _comment_folder(self) -> Path:
         """Keep Comment beside FConline so the location also works on another Windows user."""
         return self.image_folder.parent / COMMENT_FOLDER
 
-    def _run_browser(self, caption: str, groups: list[str], signature: list, done: set[str]) -> None:
+    def _run_in_background(self, work: Coroutine) -> None:
+        self.busy = True
+        self.progress.start(10)
+        self.status_var.set("Đang mở Chrome...")
+        threading.Thread(target=self._run_browser, args=(work,), daemon=True).start()
+
+    def _run_browser(self, work: Coroutine) -> None:
         try:
-            asyncio.run(self._post_to_facebook(caption, groups, signature, done))
+            asyncio.run(work)
         except Exception as error:  # noqa: BLE001
             self.root.after(0, self._finish_with_error, str(error))
         finally:
             self.busy = False
 
-    async def _hold_browser_after_error(self, closed: asyncio.Event, error: Exception) -> None:
-        """Leaving the Playwright block closes Chrome, so wait until the user closes it."""
-        self.root.after(0, self._finish_with_error, str(error))
-        await closed.wait()
-
-    def _run_commenter(self, comment_image: str) -> None:
-        try:
-            asyncio.run(self._comment_on_existing_posts(comment_image))
-        except Exception as error:  # noqa: BLE001
-            self.root.after(0, self._finish_with_error, str(error))
-        finally:
-            self.busy = False
-
-    async def _comment_on_existing_posts(self, comment_image: str) -> None:
-        done: set[str] = set()
-        profile_dir = Path(__file__).resolve().parent / "chrome-profile"
+    @asynccontextmanager
+    async def _facebook_page(self) -> AsyncIterator[tuple[Page, asyncio.Event]]:
+        """Signed-in Chrome; on an error it stays open until the user closes it."""
         async with async_playwright() as playwright:
             context = await playwright.chromium.launch_persistent_context(
-                str(profile_dir),
+                str(APP_DIR / "chrome-profile"),
                 channel="chrome",
                 headless=False,
                 args=["--start-maximized"],
@@ -496,48 +482,70 @@ class FacebookPostApp:
             try:
                 page = context.pages[0] if context.pages else await context.new_page()
                 await page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
+                await page.wait_for_timeout(3000)
+                self._set_status("Chrome đã mở. Đang kiểm tra Facebook...")
                 await self._wait_for_login(page)
                 await self._dismiss_optional_dialogs(page)
-                # One bad group must not cost the others; retry it once at the end.
-                # A group is only retried when its comment was not sent.
-                failures: dict[str, str] = {}
-                for _ in range(2):
-                    failures = {}
-                    for index, (group_name, group_url) in enumerate(COMMENT_GROUPS, start=1):
-                        if group_url in done:
-                            continue
-                        self._set_status(f"Đang comment ảnh vào group {index}/{len(COMMENT_GROUPS)}: {group_name}")
-
-                        def mark_sent(url: str = group_url) -> None:
-                            done.add(url)
-
-                        try:
-                            await self._open_comment_group(page, group_name, group_url)
-                            await self._open_my_group_posts(page)
-                            await self._comment_image_on_latest_post(page, comment_image, mark_sent)
-                        except Exception as error:  # noqa: BLE001
-                            if closed.is_set():
-                                raise RuntimeError("Chrome đã bị đóng khi đang comment.") from error
-                            failures[group_name] = str(error).splitlines()[0]
-                    if not failures:
-                        break
-                if failures:
-                    raise RuntimeError(
-                        f"Còn {len(failures)}/{len(COMMENT_GROUPS)} group chưa comment được:\n\n"
-                        + "\n".join(f"- {name}: {reason}" for name, reason in failures.items())
-                    )
-                self._discard_used_image(comment_image, done)
-                self._set_status(f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài.")
-                self.root.after(0, self._finish_commenting)
+                yield page, closed
             except Exception as error:  # noqa: BLE001
-                self._discard_used_image(comment_image, done)
-                await self._hold_browser_after_error(closed, error)
+                # Leaving the Playwright block closes Chrome.
+                self.root.after(0, self._finish_with_error, str(error))
+                await closed.wait()
+
+    async def _comment_on_existing_posts(self, comment_image: str) -> None:
+        done: set[str] = set()
+        async with self._facebook_page() as (page, closed):
+            try:
+                failures = await self._comment_on_groups(page, closed, comment_image, done)
+            finally:
+                image_left = not self._discard_used_image(comment_image, done)
+            problems = []
+            if failures:
+                problems.append(
+                    f"Còn {len(failures)}/{len(COMMENT_GROUPS)} group chưa comment được:\n\n"
+                    + "\n".join(f"- {name}: {reason}" for name, reason in failures.items())
+                )
+            if image_left:
+                problems.append(f"Ảnh đã được comment nhưng chưa xóa được, hãy tự xóa để lần sau không dùng lại:\n{comment_image}")
+            if problems:
+                raise RuntimeError("\n\n".join(problems))
+            self._set_status(f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài.")
+            self.root.after(0, self._finish_commenting)
+
+    async def _comment_on_groups(self, page: Page, closed: asyncio.Event, comment_image: str, done: set[str]) -> dict[str, str]:
+        """One bad group must not cost the others; unsent groups are retried once at the end."""
+        failures: dict[str, str] = {}
+        for _ in range(2):
+            failures = {}
+            for index, (group_name, group_url) in enumerate(COMMENT_GROUPS, start=1):
+                if group_url in done:
+                    continue
+                self._set_status(f"Đang comment ảnh vào group {index}/{len(COMMENT_GROUPS)}: {group_name}")
+
+                def mark_sent(url: str = group_url) -> None:
+                    done.add(url)
+
+                try:
+                    await self._open_comment_group(page, group_name, group_url)
+                    await self._open_my_group_posts(page)
+                    await self._comment_image_on_latest_post(page, comment_image, mark_sent)
+                except Exception as error:  # noqa: BLE001
+                    if closed.is_set():
+                        raise RuntimeError("Chrome đã bị đóng khi đang comment.") from error
+                    failures[group_name] = str(error).splitlines()[0] if str(error) else type(error).__name__
+            if not failures:
+                break
+        return failures
 
     @staticmethod
-    def _discard_used_image(comment_image: str, done: set[str]) -> None:
+    def _discard_used_image(comment_image: str, done: set[str]) -> bool:
         """Every run uses a new image, so drop this one once any group has it."""
         if done:
-            Path(comment_image).unlink(missing_ok=True)
+            try:
+                Path(comment_image).unlink(missing_ok=True)
+            except OSError:  # Dropbox can hold the file for a moment.
+                return False
+        return True
 
     async def _open_comment_group(self, page: Page, group_name: str, group_url: str) -> None:
         """Open the exact comment target without relying on Facebook search."""
@@ -578,12 +586,12 @@ class FacebookPostApp:
                 return False
             await page.wait_for_timeout(500)
 
-    async def _unsent_comment_visible(self, page: Page) -> bool:
-        """The text stays in the box until Facebook accepts the comment."""
+    async def _text_in_editor(self, page: Page, text: str) -> bool:
+        """The text stays in its box until Facebook accepts the comment or post."""
         return await page.evaluate(
             """text => [...document.querySelectorAll('[contenteditable="true"]')]
                 .some(node => node.getClientRects().length > 0 && node.innerText.includes(text))""",
-            COMMENT_TEXT,
+            text,
         )
 
     async def _wait_until_comment_saved(self, page: Page, saved_before: int) -> None:
@@ -618,7 +626,7 @@ class FacebookPostApp:
         saved_before = (await page.evaluate(COMMENT_PROGRESS_JS, COMMENT_TEXT))["saved"]
 
         async def left_the_box() -> bool:
-            return not await self._unsent_comment_visible(page)
+            return not await self._text_in_editor(page, COMMENT_TEXT)
 
         # Facebook silently ignores Enter while it is busy. Pressing again is
         # safe only because the text is still in the box, so nothing was sent.
@@ -736,7 +744,7 @@ class FacebookPostApp:
 
         for _ in range(2):
             # Copy right before pasting, in case the clipboard was used meanwhile.
-            self._copy_image_to_clipboard(Path(comment_image))
+            await asyncio.to_thread(self._copy_image_to_clipboard, Path(comment_image))
             await editor.focus()
             await page.keyboard.press("Control+V")
             if await self._wait_until(page, COMMENT_ATTACH_SECONDS, attached):
@@ -765,42 +773,24 @@ class FacebookPostApp:
             raise RuntimeError(f"Không thể copy ảnh comment vào clipboard: {result.stderr.strip()}")
 
     async def _post_to_facebook(self, caption: str, groups: list[str], signature: list, done: set[str]) -> None:
-        profile_dir = Path(__file__).resolve().parent / "chrome-profile"
-        async with async_playwright() as playwright:
-            context = await playwright.chromium.launch_persistent_context(
-                str(profile_dir),
-                channel="chrome",
-                headless=False,
-                args=["--start-maximized"],
-            )
-            closed = asyncio.Event()
-            context.on("close", lambda _: closed.set())
-            try:
-                page = context.pages[0] if context.pages else await context.new_page()
-                await page.goto("https://www.facebook.com/", wait_until="domcontentloaded")
-                await page.wait_for_timeout(3000)
-                self._set_status("Chrome đã mở. Đang kiểm tra Facebook...")
-                await self._wait_for_login(page)
-                await self._dismiss_optional_dialogs(page)
-                campaigns = (
-                    (PRIMARY_GROUP_URL, groups),
-                    (SECONDARY_PRIMARY_GROUP_URL, [SECONDARY_PRIMARY_GROUP_NAME, *SECONDARY_SHARE_GROUPS]),
-                )
-                for group_url, campaign_groups in campaigns:
-                    if group_url in done:
-                        continue
+        campaigns = (
+            (PRIMARY_GROUP_URL, groups),
+            (SECONDARY_PRIMARY_GROUP_URL, [SECONDARY_PRIMARY_GROUP_NAME, *SECONDARY_SHARE_GROUPS]),
+        )
+        async with self._facebook_page() as (page, _):
+            for group_url, campaign_groups in campaigns:
+                if group_url in done:
+                    continue
 
-                    def mark_sent(url: str = group_url) -> None:
-                        done.add(url)
-                        self._save_progress("post", signature, done)
+                def mark_sent(url: str = group_url) -> None:
+                    done.add(url)
+                    self._save_progress("post", signature, done)
 
-                    await self._open_group(page, campaign_groups[0], group_url)
-                    await self._create_post(page, caption, campaign_groups, mark_sent)
-                self._save_progress("post", signature, set())
-                self._set_status("Đã xác nhận hoàn tất cả 2 chiến dịch đăng bài.")
-                self.root.after(0, self._finish_posting)
-            except Exception as error:  # noqa: BLE001
-                await self._hold_browser_after_error(closed, error)
+                await self._open_group(page, campaign_groups[0], group_url)
+                await self._create_post(page, caption, campaign_groups, mark_sent)
+            self._save_progress("post", signature, set())
+            self._set_status("Đã xác nhận hoàn tất cả 2 chiến dịch đăng bài.")
+            self.root.after(0, self._finish_posting)
 
     async def _wait_for_login(self, page: Page) -> None:
         if not await self._needs_facebook_auth(page):
@@ -878,7 +868,7 @@ class FacebookPostApp:
 
     async def _wait_for_post_confirmation(self, page: Page, caption: str) -> None:
         self._set_status("Đang chờ Facebook xử lý ảnh và kiểm tra bài đã lên...")
-        await self._wait_until_posting_finishes(page)
+        await self._wait_until_posting_finishes(page, caption)
         await page.wait_for_timeout(3000)
         editor = await self._caption_editor(page)
         if editor is not None and await editor.is_visible():
@@ -895,23 +885,28 @@ class FacebookPostApp:
             "Có thể bài đã đăng trắng; tool không báo thành công và giữ Chrome mở để kiểm tra."
         )
 
-    async def _wait_until_posting_finishes(self, page: Page) -> None:
-        posting_labels = ("Đang đăng", "Posting", "Đang tải lên", "Uploading")
-        deadline = asyncio.get_running_loop().time() + POSTING_TIMEOUT_SECONDS
-        while asyncio.get_running_loop().time() < deadline:
-            posting_visible = False
-            for label in posting_labels:
-                matches = page.get_by_text(label, exact=True)
-                for index in range(await matches.count()):
-                    if await matches.nth(index).is_visible():
-                        posting_visible = True
-                        break
-                if posting_visible:
-                    break
-            if not posting_visible:
-                return
-            await page.wait_for_timeout(2000)
+    async def _wait_until_posting_finishes(self, page: Page, caption: str) -> None:
+        """Leaving early drops the upload, so the page must stay quiet for a few seconds."""
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + POSTING_TIMEOUT_SECONDS
+        quiet_since = None
+        while clock() < deadline:
+            if await self._still_posting(page, caption):
+                quiet_since = None
+            else:
+                quiet_since = quiet_since or clock()
+                if clock() - quiet_since >= POSTING_QUIET_SECONDS:
+                    return
+            await page.wait_for_timeout(1000)
         raise RuntimeError(f"Facebook vẫn báo đang đăng sau {POSTING_TIMEOUT_SECONDS // 60} phút. Hãy kiểm tra trong Chrome.")
+
+    async def _still_posting(self, page: Page, caption: str) -> bool:
+        if await self._text_in_editor(page, caption):
+            return True
+        for label in ("Đang đăng", "Posting", "Đang tải lên", "Uploading"):
+            if await page.get_by_text(label, exact=True).locator("visible=true").count():
+                return True
+        return False
 
     async def _close_empty_composer(self, page: Page) -> None:
         close_candidates = (
@@ -946,22 +941,23 @@ class FacebookPostApp:
                 return editor
         return None
 
-    async def _click_post_button(self, page: Page) -> None:
-        labels = re.compile(r"^Đăng$|^Post$", re.I)
+    async def _click_when_ready(self, page: Page, candidates: tuple[Locator, ...], error: str) -> None:
+        """Click the first candidate that is visible and enabled, waiting up to a minute."""
         for _ in range(60):
-            candidates = (
-                page.get_by_role("button", name=labels).last,
-                page.locator('button').filter(has_text=labels).last,
-            )
             for candidate in candidates:
                 if await candidate.is_visible() and await candidate.is_enabled():
                     await candidate.click(timeout=10000)
                     return
             await page.wait_for_timeout(1000)
-        raise RuntimeError(
-            "Không tìm thấy nút Đăng đang hoạt động sau khi chọn group. "
-            f"URL hiện tại: {page.url}"
+        raise RuntimeError(f"{error} URL hiện tại: {page.url}")
+
+    async def _click_post_button(self, page: Page) -> None:
+        labels = re.compile(r"^Đăng$|^Post$", re.I)
+        candidates = (
+            page.get_by_role("button", name=labels).last,
+            page.locator('button').filter(has_text=labels).last,
         )
+        await self._click_when_ready(page, candidates, "Không tìm thấy nút Đăng đang hoạt động sau khi chọn group.")
 
     async def _select_group_result(self, page: Page, group: str, search_term: str) -> None:
         result = await self._visible_text_match(page, group)
@@ -1054,25 +1050,20 @@ class FacebookPostApp:
             r"Thêm nhóm|Add group|Đăng vào nhóm|Post to group|Chọn nhóm|Choose group|Share to groups",
             re.I,
         )
-        for _ in range(60):
-            candidates = (
-                page.locator('button:has-text("Thêm nhóm")').last,
-                page.locator('[role="button"]:has-text("Thêm nhóm")').last,
-                page.get_by_text("Thêm nhóm", exact=True).last,
-                page.get_by_role("button", name=labels).last,
-                page.get_by_text(labels).last,
-                page.locator('[role="button"]').filter(has_text=labels).last,
-                page.locator('[aria-label]').filter(has_text=labels).last,
-            )
-            for candidate in candidates:
-                if await candidate.is_visible():
-                    await candidate.scroll_into_view_if_needed()
-                    await candidate.click(timeout=10000)
-                    return
-            await page.wait_for_timeout(1000)
-        raise RuntimeError(
+        candidates = (
+            page.locator('button:has-text("Thêm nhóm")').last,
+            page.locator('[role="button"]:has-text("Thêm nhóm")').last,
+            page.get_by_text("Thêm nhóm", exact=True).last,
+            page.get_by_role("button", name=labels).last,
+            page.get_by_text(labels).last,
+            page.locator('[role="button"]').filter(has_text=labels).last,
+            page.locator('[aria-label]').filter(has_text=labels).last,
+        )
+        await self._click_when_ready(
+            page,
+            candidates,
             "Không tìm thấy bộ chọn group trong màn hình tạo bài. Facebook không cung cấp tính năng đăng nhiều group "
-            f"cho giao diện/tài khoản này. URL hiện tại: {page.url}"
+            "cho giao diện/tài khoản này.",
         )
 
     async def _open_group(self, page: Page, group_name: str, group_url: str) -> None:
@@ -1097,23 +1088,13 @@ class FacebookPostApp:
             r"Tạo bài viết|Create post|Bạn đang nghĩ gì|Bạn viết gì đi|What's on your mind|Viết bài",
             re.I,
         )
-        for _ in range(60):
-            candidates = (
-                page.get_by_role("button", name=labels).last,
-                page.locator('[role="button"]').filter(has_text=labels).last,
-                page.locator('[aria-label*="Tạo bài viết"]').last,
-                page.locator('[aria-label*="Create post"]').last,
-            )
-            for candidate in candidates:
-                if await candidate.is_visible():
-                    await candidate.scroll_into_view_if_needed()
-                    await candidate.click(timeout=10000)
-                    return
-            await page.wait_for_timeout(1000)
-        raise RuntimeError(
-            "Không tìm thấy nút mở khung tạo bài viết sau khi đã đóng hộp thoại phụ. "
-            f"URL hiện tại: {page.url}"
+        candidates = (
+            page.get_by_role("button", name=labels).last,
+            page.locator('[role="button"]').filter(has_text=labels).last,
+            page.locator('[aria-label*="Tạo bài viết"]').last,
+            page.locator('[aria-label*="Create post"]').last,
         )
+        await self._click_when_ready(page, candidates, "Không tìm thấy nút mở khung tạo bài viết sau khi đã đóng hộp thoại phụ.")
 
     async def _click_first_visible(self, page: Page, labels: tuple[str, ...], description: str) -> None:
         for label in labels:
