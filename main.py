@@ -72,18 +72,18 @@ POSTING_TIMEOUT_SECONDS = 30 * 60
 POSTING_QUIET_SECONDS = 5
 COMMENT_GROUPS = (
     ("FC Online - Chia Sẻ Giờ RESET Giá Cầu Thủ", "https://www.facebook.com/groups/fco.congdongmuabanaccvacauthu"),
-    ("FC ONLINE - FO4 Cộng Đồng Giao Lưu FC Online Việt Nam", "https://www.facebook.com/groups/781097033387394"),
+    ("FC Online - Hội Chợ Giao Lưu Và Trao Đổi FC Online Việt Nam", "https://www.facebook.com/groups/781097033387394"),
     ("TTCN FC Online - Joyce9999 - Xmen Club", "https://www.facebook.com/groups/joyce9999fconline"),
-    ("FC ONLINE - Chia Sẻ Giờ Reset - Mua Bán Trao Đổi", "https://www.facebook.com/groups/fconlinevn"),
-    ("FC Online - Hội Chợ Giao Lưu Và Trao Đổi FC Online Việt Nam", "https://www.facebook.com/groups/1220316721441167"),
-    ("FC ONLINE FO4 GARENA VIỆT NAM", "https://www.facebook.com/groups/congdongfconlinevn"),
+    ("FC ONLINE - Chia Sẻ Giờ Reset - Mua Bán Trao Đổi", "https://www.facebook.com/groups/1220316721441167"),
+    ("FC ONLINE - FO4 Cộng Đồng Giao Lưu FC Online Việt Nam", "https://www.facebook.com/groups/congdongfconlinevn"),
+    ("FC Online - Đại Bùi FCO", "https://www.facebook.com/groups/daibuifco"),
+    ("SHOP NGUYỄN HỮU DỰ", "https://www.facebook.com/groups/shopnguyenhuudu"),
 )
 DEFAULT_GROUPS = (
     "TTCN FC Online - Joyce9999 - Xmen Club",
     "FC ONLINE - FO4 Cộng Đồng Giao Lưu FC Online Việt Nam",
     "FC ONLINE - Chia Sẻ Giờ Reset - Mua Bán Trao Đổi",
     "FC Online - Hội Chợ Giao Lưu Và Trao Đổi FC Online Việt Nam",
-    "FC Online FO4 GARENA VIỆT NAM",
     "FC Online - Chia Sẻ Giờ RESET Giá Cầu Thủ",
     "CỘNG ĐỒNG FC ONLINE FO4 GARENA VIỆT",
     "Cộng Đồng FC Online Garena Việt Nam - FO4",
@@ -91,7 +91,6 @@ DEFAULT_GROUPS = (
     "FC Online - Chia Sẻ Giờ RESET Giá Cầu Thủ (ex)",
 )
 GROUP_SEARCH_TERMS = {
-    "FC Online FO4 GARENA VIỆT NAM": "FC ONLINE FO4",
     "Mạnh Cuong Tran FC Online - Giao Lưu & Trao Đổi Về FC Online": "Manh Cuong Tran FC Online",
 }
 PRIMARY_GROUP_URL = "https://www.facebook.com/groups/joyce9999fconline"
@@ -418,7 +417,7 @@ class FacebookPostApp:
             messagebox.showwarning("Thiếu caption", "Vui lòng nhập caption.")
             return
         if not groups[0] or any(not group for group in groups[1:]):
-            messagebox.showwarning("Thiếu group", "Vui lòng nhập đủ 1 group chính và 9 group thêm.")
+            messagebox.showwarning("Thiếu group", f"Vui lòng nhập đủ 1 group chính và {len(groups) - 1} group thêm.")
             return
 
         signature = [caption, self._files_signature(self.image_paths)]
@@ -830,7 +829,7 @@ class FacebookPostApp:
         await file_input.set_input_files(self.image_paths)
         await page.wait_for_timeout(2000)
 
-        self._set_status("Đang chọn group chính và 9 group phụ...")
+        self._set_status(f"Đang chọn group chính và {len(groups) - 1} group phụ...")
         await self._click_group_selector(page)
         for group in groups[1:]:
             search = page.locator(

@@ -8,7 +8,7 @@ Sau khi bài Facebook đã xử lý xong, chạy chế độ comment:
 python main.py --comment
 ```
 
-Chế độ `--comment` không đăng bài mới và tự bắt đầu luồng comment. Tool mở lần lượt 6 group đã cấu hình, tìm bài mới nhất của tài khoản đang đăng nhập trong mỗi group, rồi comment cùng một ảnh kèm chữ `Đã bay`.
+Chế độ `--comment` không đăng bài mới và tự bắt đầu luồng comment. Tool mở lần lượt 7 group đã cấu hình, tìm bài mới nhất của tài khoản đang đăng nhập trong mỗi group, rồi comment cùng một ảnh kèm chữ `Đã bay`.
 
 Đặt ảnh comment trong folder `Comment` nằm cùng cấp với folder ảnh chính. Ví dụ, nếu folder ảnh chính là `C:\Users\TEN_USER\Dropbox\FCOnline` thì dùng:
 
@@ -18,7 +18,7 @@ C:\Users\TEN_USER\Dropbox\Comment\
 
 Tool lấy ảnh đầu tiên theo tên file (`.jpg`, `.jpeg`, `.png`, `.webp`) và copy ảnh vào clipboard trước khi dán bằng `Ctrl+V` vào ô comment. Tool chỉ gửi khi ảnh đã hiện trong ô comment, gửi lại nếu comment vẫn nằm trong ô, và thử lại một lần các group bị lỗi. Mỗi lần chạy dùng một ảnh mới: ảnh đã lên ít nhất một group sẽ bị xóa khỏi folder `Comment`, và nếu còn group lỗi thì tool liệt kê tên các group đó.
 
-Tool local trên Windows để tạo cùng một bài Facebook trong 2 lượt đăng: trước tiên vào group TTCN Joyce bằng URL trực tiếp cùng 9 group phụ đã chọn trên giao diện; tiếp theo vào group `FCO - Mua Bán Acc FC Online Vietnam` bằng URL trực tiếp cùng 9 group phụ đã cấu hình.
+Tool local trên Windows để tạo cùng một bài Facebook trong 2 lượt đăng: trước tiên vào group TTCN Joyce bằng URL trực tiếp cùng 8 group phụ đã chọn trên giao diện; tiếp theo vào group `FCO - Mua Bán Acc FC Online Vietnam` bằng URL trực tiếp cùng 9 group phụ đã cấu hình.
 
 ## Tính năng
 
