@@ -5,7 +5,6 @@ import ctypes
 import json
 import math
 import re
-import subprocess
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -815,7 +814,7 @@ class FacebookPostApp:
         editor,
         comment_image: str,
     ) -> None:
-        """Put the image in the comment box; the clipboard is only a fallback, it fails on a locked screen."""
+        """Put the image in the comment box through its own file input."""
         await editor.focus()
         if not (await self._comment_state(editor))["hasText"]:
             await editor.press_sequentially(COMMENT_TEXT)
@@ -827,40 +826,15 @@ class FacebookPostApp:
             return (await self._comment_state(editor))["attachments"] > before
 
         file_input = editor.locator("xpath=ancestor::form[1]//input[@type='file']").first
-        if await file_input.count():
-            await file_input.set_input_files(comment_image)
+        for attempt in range(2):  # The second try only happens while no image is in the box.
+            if attempt:
+                # Chrome ignores choosing the same file again. Reset it silently:
+                # Facebook removes the input when it is told that no file is chosen.
+                await file_input.evaluate("input => { input.value = ''; }", timeout=5000)
+            await file_input.set_input_files(comment_image, timeout=COMMENT_ATTACH_SECONDS * 1000)
             if await self._wait_until(page, COMMENT_ATTACH_SECONDS, attached):
                 return
-
-        for _ in range(2):
-            # Copy right before pasting, in case the clipboard was used meanwhile.
-            await asyncio.to_thread(self._copy_image_to_clipboard, Path(comment_image))
-            await editor.focus()
-            await page.keyboard.press("Control+V")
-            if await self._wait_until(page, COMMENT_ATTACH_SECONDS, attached):
-                return
-        raise RuntimeError("Đã dán nhưng ảnh không hiện trong ô bình luận.")
-
-    def _copy_image_to_clipboard(self, image_path: Path) -> None:
-        """Put a bitmap, not a file path, on the Windows clipboard for Ctrl+V."""
-        escaped_path = str(image_path).replace("'", "''")
-        command = (
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "Add-Type -AssemblyName System.Drawing; "
-            f"$image = [System.Drawing.Image]::FromFile('{escaped_path}'); "
-            "$bitmap = New-Object System.Drawing.Bitmap($image); "
-            "$image.Dispose(); "
-            "[System.Windows.Forms.Clipboard]::SetImage($bitmap); "
-            "if (-not [System.Windows.Forms.Clipboard]::ContainsImage()) { exit 1 }"
-        )
-        result = subprocess.run(
-            ["powershell", "-NoProfile", "-STA", "-Command", command],
-            capture_output=True,
-            text=True,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
-        if result.returncode:
-            raise RuntimeError(f"Không thể copy ảnh comment vào clipboard: {result.stderr.strip()}")
+        raise RuntimeError("Đã gắn ảnh nhưng ảnh không hiện trong ô bình luận.")
 
     async def _post_to_facebook(self, caption: str, groups: list[str], signature: list, done: set[str]) -> None:
         campaigns = (
