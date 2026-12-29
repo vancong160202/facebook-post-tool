@@ -6,3 +6,5 @@ chrome-profile/
 .pytest_cache/
 .facebook_post_progress.json
 images/
+auto-comment.log
+.card_cache/

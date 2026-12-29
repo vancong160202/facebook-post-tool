@@ -3,14 +3,16 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import json
+import math
 import re
 import subprocess
 import sys
 import threading
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import AsyncIterator, Callable, Coroutine
-from tkinter import END, Listbox, StringVar, Text, Tk, filedialog, messagebox
+from tkinter import BooleanVar, END, Listbox, StringVar, Text, Tk, filedialog, messagebox
 from tkinter import ttk
 
 from playwright.async_api import Locator, Page, async_playwright
@@ -31,6 +33,10 @@ COMMENT_SEND_SECONDS = 10
 COMMENT_CONFIRM_SECONDS = 180
 COMMENT_SETTLE_SECONDS = 3
 COMMENT_QUIET_SECONDS = 20
+# While the app stays open it comments again this long after each run.
+AUTO_COMMENT_MINUTES = 60
+AUTO_COMMENT_BUSY_MINUTES = 5
+AUTO_LOG_FILE = "auto-comment.log"
 # While a comment is being saved Facebook writes "Đang viết..." under it; only a
 # saved comment can be replied to.
 COMMENT_PROGRESS_JS = """text => {
@@ -126,6 +132,10 @@ def images_in(folder: Path) -> list[Path]:
     return sorted(images, key=lambda path: path.name.casefold())
 
 
+class LoginRequired(RuntimeError):
+    """Facebook wants a person at the keyboard."""
+
+
 class ActivityBar(ttk.Progressbar):
     """Moving bar while the tool works, empty bar while it is idle."""
 
@@ -146,6 +156,11 @@ class FacebookPostApp:
 
         self.image_paths: list[str] = []
         self.busy = False
+        self.unattended = False
+        self.used_images: set[tuple[str, int]] = set()
+        self.auto_timer: str | None = None
+        self.auto_comment = BooleanVar(value=True)
+        self.next_run_var = StringVar()
         self.progress_path = APP_DIR / PROGRESS_FILE
         self.settings_path = APP_DIR / SETTINGS_FILE
         self.image_folder = self._load_saved_image_folder()
@@ -156,6 +171,7 @@ class FacebookPostApp:
 
         self._build_ui()
         self.load_project_images()
+        self._schedule_auto_comment()
         if AUTO_START_POSTING and not self.comment_only_mode:
             self.root.after(1000, self.start_posting)
         elif self.comment_only_mode:
@@ -186,6 +202,8 @@ class FacebookPostApp:
             foreground=[("disabled", "white")],
             bordercolor=[("disabled", "#a9bce6"), ("focus", INK)],
         )
+        style.configure("TCheckbutton", background=PAGE, indicatorbackground=PANEL, indicatorforeground=BLUE)
+        style.map("TCheckbutton", background=[("active", PAGE)])
         style.configure("TEntry", fieldbackground=PANEL, bordercolor=BORDER, lightcolor=PANEL, darkcolor=PANEL, padding=(px(8), px(5)))
         style.map("TEntry", bordercolor=[("focus", BLUE)], lightcolor=[("focus", PANEL)])
         style.configure("TNotebook", background=PANEL, borderwidth=0, bordercolor=PANEL, lightcolor=PANEL, darkcolor=PANEL, tabmargins=0)
@@ -231,6 +249,14 @@ class FacebookPostApp:
         status.bind("<Configure>", lambda event: status.configure(wraplength=event.width))
         ttk.Button(footer, text=f"Comment ảnh vào {len(COMMENT_GROUPS)} bài", command=self.start_commenting).grid(row=1, column=1, padx=(0, px(10)))
         ttk.Button(footer, text="Mở Facebook và đăng bài", style="Primary.TButton", command=self.start_posting).grid(row=1, column=2)
+        auto = ttk.Frame(footer, style="Page.TFrame")
+        auto.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(px(8), 0))
+        ttk.Checkbutton(
+            auto,
+            text=f"Treo app: tự comment mỗi {AUTO_COMMENT_MINUTES} phút",
+            variable=self.auto_comment, command=self._schedule_auto_comment,
+        ).pack(side="left")
+        ttk.Label(auto, textvariable=self.next_run_var, style="Status.TLabel").pack(side="left", padx=(px(12), 0))
 
     def _build_image_panel(self, parent: ttk.Frame) -> None:
         px = self._px
@@ -427,8 +453,51 @@ class FacebookPostApp:
         if done is None:
             self.status_var.set("Đã dừng theo yêu cầu.")
             return
+        if self._warn_if_busy():  # An automatic run can begin while the question is open.
+            return
 
         self._run_in_background(self._post_to_facebook(caption, groups, signature, done))
+
+    def _schedule_auto_comment(self, minutes: int = AUTO_COMMENT_MINUTES) -> None:
+        """Replace any waiting run with one that many minutes from now."""
+        if self.auto_timer:
+            self.root.after_cancel(self.auto_timer)
+            self.auto_timer = None
+        if not self.auto_comment.get():
+            self.next_run_var.set("")
+            return
+        self._count_down(datetime.now() + timedelta(minutes=minutes))
+
+    def _count_down(self, due: datetime) -> None:
+        """Refresh the countdown every second and start the run when it reaches zero."""
+        left = (due - datetime.now()).total_seconds()
+        if left <= 0:
+            self.auto_timer = None
+            self._auto_comment_due()
+            return
+        minutes, seconds = divmod(math.ceil(left), 60)
+        self.next_run_var.set(f"Lượt tới: {due:%H:%M} (còn {minutes:02}:{seconds:02})")
+        self.auto_timer = self.root.after(1000, self._count_down, due)
+
+    def _auto_comment_due(self) -> None:
+        if self.busy:
+            self._schedule_auto_comment(AUTO_COMMENT_BUSY_MINUTES)
+            return
+        comment_image = self._comment_image_path()
+        if comment_image is None:
+            self._report_auto_run("Bỏ qua lượt này vì folder Comment hết ảnh.")
+            self._schedule_auto_comment()
+            return
+        self.next_run_var.set("")
+        self.unattended = True
+        self._run_in_background(self._comment_on_existing_posts(str(comment_image)))
+
+    def _report_auto_run(self, text: str) -> None:
+        """Nobody is watching an automatic run, so it writes a log instead of opening dialogs."""
+        line = f"{datetime.now():%H:%M %d/%m} {' '.join(text.split())}"
+        self.status_var.set(line)
+        with (APP_DIR / AUTO_LOG_FILE).open("a", encoding="utf-8") as log:
+            log.write(line + "\n")
 
     def start_commenting(self) -> None:
         """Run manually after the main posts have had time to appear in each group."""
@@ -445,8 +514,12 @@ class FacebookPostApp:
         self._run_in_background(self._comment_on_existing_posts(str(comment_image)))
 
     def _comment_image_path(self) -> Path | None:
-        images = images_in(self._comment_folder())
+        images = [path for path in images_in(self._comment_folder()) if self._image_key(path) not in self.used_images]
         return images[0] if images else None
+
+    @staticmethod
+    def _image_key(path: Path) -> tuple[str, int]:
+        return str(path), path.stat().st_mtime_ns
 
     def _comment_folder(self) -> Path:
         """Keep Comment beside FConline so the location also works on another Windows user."""
@@ -462,13 +535,21 @@ class FacebookPostApp:
         try:
             asyncio.run(work)
         except Exception as error:  # noqa: BLE001
-            self.root.after(0, self._finish_with_error, str(error))
+            self.root.after(0, self._finish_with_error, str(error), self.unattended, isinstance(error, LoginRequired))
         finally:
-            self.busy = False
+            self.root.after(0, self._run_ended)
+
+    def _run_ended(self) -> None:
+        self.busy = False
+        self.unattended = False
+        self._schedule_auto_comment()
 
     @asynccontextmanager
     async def _facebook_page(self) -> AsyncIterator[tuple[Page, asyncio.Event]]:
-        """Signed-in Chrome; on an error it stays open until the user closes it."""
+        """Signed-in Chrome; on an error it stays open until the user closes it.
+
+        An unattended run closes it instead, so that the next run can start.
+        """
         async with async_playwright() as playwright:
             context = await playwright.chromium.launch_persistent_context(
                 str(APP_DIR / "chrome-profile"),
@@ -487,6 +568,8 @@ class FacebookPostApp:
                 await self._dismiss_optional_dialogs(page)
                 yield page, closed
             except Exception as error:  # noqa: BLE001
+                if self.unattended:
+                    raise
                 # Leaving the Playwright block closes Chrome.
                 self.root.after(0, self._finish_with_error, str(error))
                 await closed.wait()
@@ -498,6 +581,8 @@ class FacebookPostApp:
                 failures = await self._comment_on_groups(page, closed, comment_image, done)
             finally:
                 image_left = not self._discard_used_image(comment_image, done)
+                if image_left:
+                    self.used_images.add(self._image_key(Path(comment_image)))
             problems = []
             if failures:
                 problems.append(
@@ -509,7 +594,7 @@ class FacebookPostApp:
             if problems:
                 raise RuntimeError("\n\n".join(problems))
             self._set_status(f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài.")
-            self.root.after(0, self._finish_commenting)
+            self.root.after(0, self._finish_commenting, self.unattended)
 
     async def _comment_on_groups(self, page: Page, closed: asyncio.Event, comment_image: str, done: set[str]) -> dict[str, str]:
         """One bad group must not cost the others; unsent groups are retried once at the end."""
@@ -730,7 +815,7 @@ class FacebookPostApp:
         editor,
         comment_image: str,
     ) -> None:
-        """Paste the selected Dropbox image into the active Facebook comment editor."""
+        """Put the image in the comment box; the clipboard is only a fallback, it fails on a locked screen."""
         await editor.focus()
         if not (await self._comment_state(editor))["hasText"]:
             await editor.press_sequentially(COMMENT_TEXT)
@@ -740,6 +825,12 @@ class FacebookPostApp:
 
         async def attached() -> bool:
             return (await self._comment_state(editor))["attachments"] > before
+
+        file_input = editor.locator("xpath=ancestor::form[1]//input[@type='file']").first
+        if await file_input.count():
+            await file_input.set_input_files(comment_image)
+            if await self._wait_until(page, COMMENT_ATTACH_SECONDS, attached):
+                return
 
         for _ in range(2):
             # Copy right before pasting, in case the clipboard was used meanwhile.
@@ -794,6 +885,8 @@ class FacebookPostApp:
     async def _wait_for_login(self, page: Page) -> None:
         if not await self._needs_facebook_auth(page):
             return
+        if self.unattended:
+            raise LoginRequired("Facebook đòi đăng nhập hoặc xác minh. Đã tắt tự comment, hãy bấm nút comment để đăng nhập lại.")
 
         self._set_status("Vui lòng đăng nhập và hoàn tất xác minh 2 bước trong Chrome...")
         for _ in range(600):
@@ -1109,17 +1202,26 @@ class FacebookPostApp:
     def _set_status(self, text: str) -> None:
         self.root.after(0, lambda: self.status_var.set(text))
 
-    def _finish_with_error(self, error: str) -> None:
+    def _finish_with_error(self, error: str, unattended: bool = False, login_required: bool = False) -> None:
         self.progress.stop()
+        if unattended:
+            if login_required:
+                self.auto_comment.set(False)
+            self._report_auto_run(f"Lỗi: {error}")
+            return
         self.status_var.set("Có lỗi. Hãy kiểm tra rồi đóng Chrome trước khi chạy lại.")
         messagebox.showerror("Không thể hoàn tất", error)
 
     def _finish_posting(self) -> None:
         self.progress.stop()
+        self.status_var.set("Đã đăng xong cả 2 lượt.")
         messagebox.showinfo("Hoàn tất", "Đã đăng thành công trên 2 group chính và các group chia sẻ kèm theo.")
 
-    def _finish_commenting(self) -> None:
+    def _finish_commenting(self, unattended: bool = False) -> None:
         self.progress.stop()
+        if unattended:
+            self._report_auto_run(f"Đã tự comment ảnh vào {len(COMMENT_GROUPS)} bài.")
+            return
         self.status_var.set(f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài.")
         messagebox.showinfo("Hoàn tất", f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài trong group.")
 

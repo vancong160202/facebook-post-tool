@@ -16,7 +16,33 @@ Chế độ `--comment` không đăng bài mới và tự bắt đầu luồng c
 C:\Users\TEN_USER\Dropbox\Comment\
 ```
 
-Tool lấy ảnh đầu tiên theo tên file (`.jpg`, `.jpeg`, `.png`, `.webp`) và copy ảnh vào clipboard trước khi dán bằng `Ctrl+V` vào ô comment. Tool chỉ gửi khi ảnh đã hiện trong ô comment, gửi lại nếu comment vẫn nằm trong ô, và thử lại một lần các group bị lỗi. Mỗi lần chạy dùng một ảnh mới: ảnh đã lên ít nhất một group sẽ bị xóa khỏi folder `Comment`, và nếu còn group lỗi thì tool liệt kê tên các group đó.
+Tool lấy ảnh đầu tiên theo tên file (`.jpg`, `.jpeg`, `.png`, `.webp`) và gắn thẳng vào ô comment (nếu không được thì mới dán bằng `Ctrl+V`). Tool chỉ gửi khi ảnh đã hiện trong ô comment, gửi lại nếu comment vẫn nằm trong ô, và thử lại một lần các group bị lỗi. Mỗi lần chạy dùng một ảnh mới: ảnh đã lên ít nhất một group sẽ bị xóa khỏi folder `Comment`, và nếu còn group lỗi thì tool liệt kê tên các group đó.
+
+## Treo app để tự comment
+
+Cứ để cửa sổ app mở: 60 phút sau mỗi lượt đăng hoặc comment, app tự comment một ảnh mới vào các group, lặp lại cho đến khi tắt app. Lượt nào folder `Comment` hết ảnh thì app bỏ qua. Bỏ tick **Treo app** ở cuối cửa sổ nếu không muốn tự comment. Muốn đổi khoảng cách, sửa `AUTO_COMMENT_MINUTES` đầu file `main.py`.
+
+- `python main.py`: mở lên là đăng bài, sau đó cứ 60 phút comment một lượt.
+- `python main.py --comment`: mở lên là comment ngay, sau đó cứ 60 phút một lượt.
+
+Lượt tự chạy không hiện hộp thoại: kết quả ghi ở dòng trạng thái và trong `auto-comment.log`. Nếu Facebook đòi đăng nhập hoặc xác minh, app tự tắt chế độ này. Laptop phải đang mở, không Sleep.
+
+## Tìm thẻ trong ảnh
+
+Bấm đúp `tim-the.bat` (hoặc chạy `python search.py`) rồi gõ tên cầu thủ:
+
+- `neymar`: mọi mùa của Neymar.
+- `ronaldo 22ts`: đúng một mùa.
+- `neymar, ronaldo`: nhiều người, cách nhau bằng dấu phẩy.
+- `?`: các thẻ tool chưa đọc được tên hoặc mùa.
+
+Bấm vào thẻ để mở ảnh gốc. Chuột phải để sửa tên hoặc mùa: khi game có mùa mới, tool hiện `?`, chỉ cần đặt tên mùa đó một lần. Mẫu nhãn mùa nằm trong `seasons.json`.
+
+Lần đầu tool đọc hết ảnh mất khoảng 1 phút, sau đó chỉ đọc ảnh mới hoặc ảnh vừa sửa. Bấm **Quét lại** nếu đổi ảnh khi cửa sổ đang mở. Tool chỉ đọc folder ảnh, không sửa gì trong đó.
+
+Xem kết quả ngay trong terminal: `python search.py neymar, ronaldo`.
+
+## Đăng bài
 
 Tool local trên Windows để tạo cùng một bài Facebook trong 2 lượt đăng: trước tiên vào group TTCN Joyce bằng URL trực tiếp cùng 8 group phụ đã chọn trên giao diện; tiếp theo vào group `FCO - Mua Bán Acc FC Online Vietnam` bằng URL trực tiếp cùng 9 group phụ đã cấu hình.
 
