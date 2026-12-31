@@ -7,14 +7,17 @@ import math
 import re
 import sys
 import threading
+import webbrowser
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import AsyncIterator, Callable, Coroutine
-from tkinter import BooleanVar, END, Listbox, StringVar, Text, Tk, filedialog, messagebox
+from tkinter import BooleanVar, END, Listbox, StringVar, Text, Tk, Toplevel, filedialog, messagebox
 from tkinter import ttk
 
 from playwright.async_api import Locator, Page, async_playwright
+
+from dropbox_web import DropboxWeb, authorize_url, connect, new_verifier
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -24,7 +27,11 @@ POST_IMAGE_LIMIT = 80
 AUTO_START_POSTING = True
 PROJECT_IMAGE_FOLDER = "images"
 COMMENT_FOLDER = "Comment"
+WEB_IMAGE_FOLDER = APP_DIR / "dropbox-cache" / "FCOnline"
+DROPBOX_POST_FOLDER = "/FCOnline"
+DROPBOX_COMMENT_FOLDER = f"/{COMMENT_FOLDER}"
 COMMENT_TEXT = "Đã bay"
+COMMENT_TEXT_WITHOUT_IMAGE = "up"  # Sent when the Comment folder has no image.
 COMMENT_FIND_POST_SECONDS = 20
 COMMENT_ATTACH_SECONDS = 20
 COMMENT_UPLOAD_SECONDS = 90
@@ -46,7 +53,7 @@ COMMENT_PROGRESS_JS = """text => {
         pending: [...document.querySelectorAll('span, div, a')]
             .some(node => !node.childElementCount && pending.test(node.textContent.trim()) && shown(node)),
         saved: [...document.querySelectorAll('[role="article"]')].filter(node =>
-            shown(node) && node.innerText.includes(text)
+            shown(node) && node.innerText.split('\\n').some(line => line.trim() === text)
             && !node.querySelector('[role="article"]')
             && [...node.querySelectorAll('[role="button"], button, a')].some(item => reply.test(item.innerText.trim()))
         ).length,
@@ -162,7 +169,9 @@ class FacebookPostApp:
         self.next_run_var = StringVar()
         self.progress_path = APP_DIR / PROGRESS_FILE
         self.settings_path = APP_DIR / SETTINGS_FILE
-        self.image_folder = self._load_saved_image_folder()
+        self.image_folder, self.dropbox = self._load_image_source()
+        self.dropbox_verifier = new_verifier()  # A code stays valid if the window is closed and reopened.
+        self.comment_entry: dict | None = None  # The Dropbox file behind the current comment image.
         self.group_vars = [StringVar(value=group) for group in DEFAULT_GROUPS]
         self.status_var = StringVar(value="Sẵn sàng")
         self.image_count_var = StringVar(value="Chưa có ảnh")
@@ -171,7 +180,9 @@ class FacebookPostApp:
         self._build_ui()
         self.load_project_images()
         self._schedule_auto_comment()
-        if AUTO_START_POSTING and not self.comment_only_mode:
+        if not self.dropbox and not self.image_paths:
+            self.root.after(500, self.connect_dropbox)  # Nothing to post or comment with yet.
+        elif AUTO_START_POSTING and not self.comment_only_mode:
             self.root.after(1000, self.start_posting)
         elif self.comment_only_mode:
             self.root.after(1000, self.start_commenting)
@@ -246,7 +257,7 @@ class FacebookPostApp:
         status = ttk.Label(footer, textvariable=self.status_var, style="Status.TLabel")
         status.grid(row=1, column=0, sticky="ew", padx=(0, px(16)))
         status.bind("<Configure>", lambda event: status.configure(wraplength=event.width))
-        ttk.Button(footer, text=f"Comment ảnh vào {len(COMMENT_GROUPS)} bài", command=self.start_commenting).grid(row=1, column=1, padx=(0, px(10)))
+        ttk.Button(footer, text=f"Comment vào {len(COMMENT_GROUPS)} bài", command=self.start_commenting).grid(row=1, column=1, padx=(0, px(10)))
         ttk.Button(footer, text="Mở Facebook và đăng bài", style="Primary.TButton", command=self.start_posting).grid(row=1, column=2)
         auto = ttk.Frame(footer, style="Page.TFrame")
         auto.grid(row=2, column=0, columnspan=3, sticky="ew", pady=(px(8), 0))
@@ -259,7 +270,7 @@ class FacebookPostApp:
 
     def _build_image_panel(self, parent: ttk.Frame) -> None:
         px = self._px
-        panel = self._panel(parent, "Ảnh từ Dropbox")
+        panel = self._panel(parent, "Ảnh đăng bài")
         panel.pack(fill="both", expand=True)
         ttk.Label(panel, textvariable=self.image_count_var).pack(anchor="w")
         folder = ttk.Label(panel, textvariable=self.folder_var, style="Muted.TLabel")
@@ -268,8 +279,9 @@ class FacebookPostApp:
 
         buttons = ttk.Frame(panel, style="Panel.TFrame")
         buttons.pack(side="bottom", fill="x", pady=(px(10), 0))
-        ttk.Button(buttons, text="Đổi folder", command=self.choose_dropbox_folder).pack(side="left")
-        ttk.Button(buttons, text="Nạp lại ảnh", command=self.load_project_images).pack(side="left", padx=(px(8), 0))
+        ttk.Button(buttons, text="Dropbox", command=self.connect_dropbox).pack(side="left")
+        ttk.Button(buttons, text="Folder máy", command=self.choose_dropbox_folder).pack(side="left", padx=(px(8), 0))
+        ttk.Button(buttons, text="Nạp lại", command=self.reload_images).pack(side="left", padx=(px(8), 0))
 
         files = ttk.Frame(panel, style="Panel.TFrame")
         files.pack(fill="both", expand=True)
@@ -318,7 +330,7 @@ class FacebookPostApp:
 
     def load_project_images(self) -> None:
         folder = self.image_folder
-        if not folder.exists():
+        if not folder.exists() and not self.dropbox:
             folder = APP_DIR / PROJECT_IMAGE_FOLDER
         available_images = {path.name.casefold(): path for path in images_in(folder)}
         order_file = folder / "order.txt"
@@ -344,7 +356,7 @@ class FacebookPostApp:
         self.image_paths = [str(path) for path in image_paths[:POST_IMAGE_LIMIT]]
         self.image_list.delete(0, END)
         self.image_list.insert(END, *(f"  {Path(path).name}" for path in self.image_paths))
-        self.folder_var.set(str(folder))
+        self.folder_var.set(f"Dropbox web: {DROPBOX_POST_FOLDER}" if self.dropbox else str(folder))
         self.image_count_var.set(self._image_count_text(len(image_paths)))
 
     @staticmethod
@@ -356,35 +368,156 @@ class FacebookPostApp:
         return f"{found} ảnh sẽ đăng, tối đa {POST_IMAGE_LIMIT}"
 
     def choose_dropbox_folder(self) -> None:
-        folder = filedialog.askdirectory(title="Chọn folder ảnh Dropbox đã đồng bộ trên laptop")
+        """Use a folder on this machine instead of Dropbox."""
+        if self._warn_if_busy():
+            return
+        folder = filedialog.askdirectory(title="Chọn folder ảnh trên máy")
         if not folder:
             return
+        self.dropbox = None
+        self.comment_entry = None
         self.image_folder = Path(folder)
-        self.settings_path.write_text(
-            json.dumps({"image_folder": str(self.image_folder)}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        self._save_settings({"image_folder": str(self.image_folder)})
         self.load_project_images()
 
-    def _load_saved_image_folder(self) -> Path:
-        if self.settings_path.exists():
-            try:
-                settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
-                saved_folder = settings["image_folder"]
-                if saved_folder and Path(saved_folder).is_dir():
-                    return Path(saved_folder)
-            except (OSError, TypeError, ValueError, KeyError):
-                pass
+    def connect_dropbox(self) -> None:
+        if self._warn_if_busy():
+            return
+        px = self._px
+        verifier = self.dropbox_verifier
+        window = Toplevel(self.root, bg=PANEL)
+        window.title("Kết nối Dropbox")
+        window.transient(self.root)
+        window.resizable(False, False)
+        frame = ttk.Frame(window, style="Panel.TFrame", padding=px(18))
+        frame.pack()
 
-        for candidate in (
-            Path.home() / "Dropbox" / "FConline",
-            Path.home() / "Dropbox" / "FCOnline",
-            Path("C:/Dropbox/FConline"),
-            Path("C:/Dropbox/FCOnline"),
-        ):
-            if candidate.exists():
-                return candidate
-        return APP_DIR / PROJECT_IMAGE_FOLDER
+        def field(label: str) -> ttk.Entry:
+            ttk.Label(frame, text=label, wraplength=px(480)).pack(anchor="w")
+            entry = ttk.Entry(frame, width=60, font=(FONT, 10))
+            entry.pack(fill="x", pady=(px(4), px(12)))
+            return entry
+
+        def open_page() -> None:
+            if key.get().strip():
+                webbrowser.open(authorize_url(key.get().strip(), verifier))
+            else:
+                messagebox.showwarning("Thiếu App key", "Hãy dán App key trước.", parent=window)
+
+        def save() -> None:
+            app_key, code_text = key.get().strip(), code.get().strip()
+            if not app_key or not code_text:
+                messagebox.showwarning("Chưa đủ", "Cần cả App key và mã Dropbox đưa.", parent=window)
+                return
+            window.destroy()
+            if self._warn_if_busy():  # An automatic run can begin while this window is open.
+                return
+            self._connect_dropbox(app_key, code_text, verifier)
+
+        key = field("1. App key của app Dropbox (cách tạo có trong README)")
+        ttk.Button(frame, text="2. Mở trang cho phép", command=open_page).pack(anchor="w", pady=(0, px(12)))
+        code = field("3. Bấm Cho phép trên trang đó rồi dán mã vào đây")
+        ttk.Button(frame, text="Kết nối", style="Primary.TButton", command=save).pack(anchor="e")
+        saved = self._load_settings().get("dropbox")
+        if isinstance(saved, dict) and saved.get("app_key"):
+            key.insert(0, saved["app_key"])
+            code.focus_set()
+        else:
+            key.focus_set()
+
+    def _connect_dropbox(self, app_key: str, code: str, verifier: str) -> None:
+        connected: dict[str, str] = {}
+
+        def work() -> None:
+            token = connect(app_key, code, verifier)
+            connected.update(app_key=app_key, refresh_token=token)
+
+        def done() -> None:
+            self._save_settings({"dropbox": connected})
+            self.dropbox = DropboxWeb(**connected)
+            self.dropbox_verifier = new_verifier()
+            self.image_folder = WEB_IMAGE_FOLDER
+            self.reload_images()
+
+        self._use_dropbox(work, done, self._show_download_error)
+
+    def reload_images(self) -> None:
+        if not self.dropbox:
+            self.load_project_images()
+            return
+        if self._warn_if_busy():
+            return
+        comments = 0
+
+        def work() -> None:
+            nonlocal comments
+            comments = len(self.dropbox.files(DROPBOX_COMMENT_FOLDER, IMAGE_EXTENSIONS))
+            self._download_post_images()
+
+        def done() -> None:
+            self.load_project_images()
+            self.status_var.set(f"Đã tải ảnh từ Dropbox. Còn {comments} ảnh comment.")
+
+        self._use_dropbox(work, done, self._show_download_error)
+
+    def _download_post_images(self) -> None:
+        self.dropbox.sync_folder(
+            DROPBOX_POST_FOLDER, WEB_IMAGE_FOLDER, IMAGE_EXTENSIONS,
+            lambda number, total: self._set_status(f"Đang tải ảnh từ Dropbox: {number}/{total}"),
+        )
+
+    def _download_comment_image(self) -> None:
+        found = self.dropbox.fetch_next(DROPBOX_COMMENT_FOLDER, self._comment_folder(), IMAGE_EXTENSIONS)
+        self.comment_entry = found[1] if found else None
+
+    def _show_download_error(self, error: str) -> None:
+        self.status_var.set("Không lấy được ảnh từ Dropbox.")
+        messagebox.showerror("Không lấy được ảnh", error)
+
+    def _use_dropbox(self, work: Callable[[], None], done: Callable[[], None], failed: Callable[[str], None]) -> None:
+        """Talk to Dropbox in the background, then go on in the window's thread."""
+        self.busy = True
+        self.progress.start(10)
+        self.status_var.set("Đang kết nối Dropbox...")
+
+        def finish(error: str | None) -> None:
+            self.busy = False
+            self.progress.stop()
+            if error is None:
+                done()
+            else:
+                failed(error)
+
+        def run() -> None:
+            error = None
+            try:
+                work()
+            except Exception as problem:  # noqa: BLE001
+                error = str(problem) or type(problem).__name__
+            self.root.after(0, finish, error)
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _save_settings(self, settings: dict) -> None:
+        self.settings_path.write_text(json.dumps(settings, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def _load_settings(self) -> dict:
+        try:
+            settings = json.loads(self.settings_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return settings if isinstance(settings, dict) else {}
+
+    def _load_image_source(self) -> tuple[Path, DropboxWeb | None]:
+        """The folder to read images from, and the Dropbox connection that fills it, if any."""
+        settings = self._load_settings()
+        login = settings.get("dropbox")
+        if isinstance(login, dict) and login.get("app_key") and login.get("refresh_token"):
+            return WEB_IMAGE_FOLDER, DropboxWeb(login["app_key"], login["refresh_token"])
+        folder = settings.get("image_folder")
+        if isinstance(folder, str) and folder and Path(folder).is_dir():
+            return Path(folder), None
+        return APP_DIR / PROJECT_IMAGE_FOLDER, None
 
     def _load_progress(self) -> dict:
         try:
@@ -429,13 +562,19 @@ class FacebookPostApp:
     def start_posting(self) -> None:
         if self._warn_if_busy():
             return
+        if self.dropbox:
+            self._use_dropbox(self._download_post_images, self._start_posting_images, self._show_download_error)
+        else:
+            self._start_posting_images()
+
+    def _start_posting_images(self) -> None:
         self.load_project_images()
         caption = self.caption.get("1.0", END).strip()
         groups = [group.get().strip() for group in self.group_vars]
         if not 1 <= len(self.image_paths) <= POST_IMAGE_LIMIT:
             messagebox.showwarning(
                 "Số lượng ảnh không hợp lệ",
-                f"Folder Dropbox cần có từ 1 đến {POST_IMAGE_LIMIT} ảnh. Hiện có {len(self.image_paths)} ảnh.",
+                f"Cần có từ 1 đến {POST_IMAGE_LIMIT} ảnh, hiện có {len(self.image_paths)}. Hãy bấm Dropbox hoặc Folder máy để chọn ảnh.",
             )
             return
         if not caption:
@@ -482,14 +621,8 @@ class FacebookPostApp:
         if self.busy:
             self._schedule_auto_comment(AUTO_COMMENT_BUSY_MINUTES)
             return
-        comment_image = self._comment_image_path()
-        if comment_image is None:
-            self._report_auto_run("Bỏ qua lượt này vì folder Comment hết ảnh.")
-            self._schedule_auto_comment()
-            return
         self.next_run_var.set("")
-        self.unattended = True
-        self._run_in_background(self._comment_on_existing_posts(str(comment_image)))
+        self._begin_commenting(unattended=True)
 
     def _report_auto_run(self, text: str) -> None:
         """Nobody is watching an automatic run, so it writes a log instead of opening dialogs."""
@@ -502,15 +635,27 @@ class FacebookPostApp:
         """Run manually after the main posts have had time to appear in each group."""
         if self._warn_if_busy():
             return
-        comment_image = self._comment_image_path()
-        if comment_image is None:
-            messagebox.showwarning(
-                "Chưa có ảnh comment",
-                f"Hãy đặt một ảnh vào folder Dropbox: {self._comment_folder()}",
-            )
-            return
+        self._begin_commenting(unattended=False)
 
-        self._run_in_background(self._comment_on_existing_posts(str(comment_image)))
+    def _begin_commenting(self, unattended: bool) -> None:
+        def start() -> None:
+            self.unattended = unattended
+            self._run_in_background(self._comment_on_existing_posts(self._comment_image_path()))
+
+        def failed(error: str) -> None:
+            # "up" is for an empty folder, not for a folder that cannot be read.
+            if unattended:
+                self._report_auto_run(f"Lỗi: {error}")
+            else:
+                self._show_download_error(error)
+            self._schedule_auto_comment()
+
+        if self.dropbox:
+            self._use_dropbox(self._download_comment_image, start, failed)
+        elif self._comment_folder().is_dir():
+            start()
+        else:
+            failed(f"Không thấy folder ảnh comment: {self._comment_folder()}. Hãy bấm Dropbox để kết nối.")
 
     def _comment_image_path(self) -> Path | None:
         images = [path for path in images_in(self._comment_folder()) if self._image_key(path) not in self.used_images]
@@ -573,15 +718,18 @@ class FacebookPostApp:
                 self.root.after(0, self._finish_with_error, str(error))
                 await closed.wait()
 
-    async def _comment_on_existing_posts(self, comment_image: str) -> None:
+    async def _comment_on_existing_posts(self, comment_image: Path | None) -> None:
         done: set[str] = set()
+        deleted_online = True
         async with self._facebook_page() as (page, closed):
             try:
                 failures = await self._comment_on_groups(page, closed, comment_image, done)
             finally:
+                if comment_image and done and self.dropbox and self.comment_entry:
+                    deleted_online = self.dropbox.delete_used(self.comment_entry, comment_image.parent)
                 image_left = not self._discard_used_image(comment_image, done)
                 if image_left:
-                    self.used_images.add(self._image_key(Path(comment_image)))
+                    self.used_images.add(self._image_key(comment_image))
             problems = []
             if failures:
                 problems.append(
@@ -592,10 +740,13 @@ class FacebookPostApp:
                 problems.append(f"Ảnh đã được comment nhưng chưa xóa được, hãy tự xóa để lần sau không dùng lại:\n{comment_image}")
             if problems:
                 raise RuntimeError("\n\n".join(problems))
-            self._set_status(f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài.")
-            self.root.after(0, self._finish_commenting, self.unattended)
+            what = "ảnh" if comment_image else f'"{COMMENT_TEXT_WITHOUT_IMAGE}" (folder Comment hết ảnh)'
+            summary = f"comment {what} vào {len(COMMENT_GROUPS)} bài."
+            if not deleted_online:
+                summary += " Chưa xóa được ảnh trên Dropbox, sẽ xóa ở lượt sau."
+            self.root.after(0, self._finish_commenting, summary, self.unattended)
 
-    async def _comment_on_groups(self, page: Page, closed: asyncio.Event, comment_image: str, done: set[str]) -> dict[str, str]:
+    async def _comment_on_groups(self, page: Page, closed: asyncio.Event, comment_image: Path | None, done: set[str]) -> dict[str, str]:
         """One bad group must not cost the others; unsent groups are retried once at the end."""
         failures: dict[str, str] = {}
         for _ in range(2):
@@ -603,7 +754,7 @@ class FacebookPostApp:
             for index, (group_name, group_url) in enumerate(COMMENT_GROUPS, start=1):
                 if group_url in done:
                     continue
-                self._set_status(f"Đang comment ảnh vào group {index}/{len(COMMENT_GROUPS)}: {group_name}")
+                self._set_status(f"Đang comment vào group {index}/{len(COMMENT_GROUPS)}: {group_name}")
 
                 def mark_sent(url: str = group_url) -> None:
                     done.add(url)
@@ -611,7 +762,7 @@ class FacebookPostApp:
                 try:
                     await self._open_comment_group(page, group_name, group_url)
                     await self._open_my_group_posts(page)
-                    await self._comment_image_on_latest_post(page, comment_image, mark_sent)
+                    await self._comment_on_latest_post(page, comment_image, mark_sent)
                 except Exception as error:  # noqa: BLE001
                     if closed.is_set():
                         raise RuntimeError("Chrome đã bị đóng khi đang comment.") from error
@@ -621,11 +772,11 @@ class FacebookPostApp:
         return failures
 
     @staticmethod
-    def _discard_used_image(comment_image: str, done: set[str]) -> bool:
+    def _discard_used_image(comment_image: Path | None, done: set[str]) -> bool:
         """Every run uses a new image, so drop this one once any group has it."""
-        if done:
+        if comment_image and done:
             try:
-                Path(comment_image).unlink(missing_ok=True)
+                comment_image.unlink(missing_ok=True)
             except OSError:  # Dropbox can hold the file for a moment.
                 return False
         return True
@@ -647,18 +798,28 @@ class FacebookPostApp:
         await page.goto(f"{group_url}/user/{user_id}/", wait_until="domcontentloaded")
         await page.wait_for_timeout(2000)
 
-    async def _comment_image_on_latest_post(self, page: Page, comment_image: str, mark_sent: Callable[[], None]) -> None:
+    async def _comment_on_latest_post(self, page: Page, comment_image: Path | None, mark_sent: Callable[[], None]) -> None:
         """Comment on the newest post and only report it sent once Facebook took it."""
         post, comment_action = await self._latest_group_post_and_comment_action(page)
         await comment_action.click(timeout=10000)
 
         editor = await self._active_comment_editor(page, post, comment_action)
-        await self._attach_image_to_comment(page, editor, comment_image)
-        await self._send_comment(page, editor)
+        text = COMMENT_TEXT if comment_image else COMMENT_TEXT_WITHOUT_IMAGE
+        await self._type_comment(editor, text)
+        if comment_image:
+            await self._attach_image_to_comment(page, editor, comment_image)
+        await self._send_comment(page, editor, text)
         mark_sent()
 
-    async def _comment_state(self, editor) -> dict:
-        return await editor.evaluate(COMMENT_STATE_JS, COMMENT_TEXT, timeout=5000)
+    async def _comment_state(self, editor, text: str = "") -> dict:
+        return await editor.evaluate(COMMENT_STATE_JS, text, timeout=5000)
+
+    async def _type_comment(self, editor, text: str) -> None:
+        await editor.focus()
+        if not (await self._comment_state(editor, text))["hasText"]:
+            await editor.press_sequentially(text)
+        if not (await self._comment_state(editor, text))["hasText"]:
+            raise RuntimeError("Không nhập được chữ vào ô bình luận.")
 
     async def _wait_until(self, page: Page, seconds: int, condition: Callable) -> bool:
         deadline = asyncio.get_running_loop().time() + seconds
@@ -677,14 +838,14 @@ class FacebookPostApp:
             text,
         )
 
-    async def _wait_until_comment_saved(self, page: Page, saved_before: int) -> None:
+    async def _wait_until_comment_saved(self, page: Page, text: str, saved_before: int) -> None:
         """Stay on the post: leaving while it says "Đang viết..." loses the comment."""
         self._set_status("Đã bấm gửi, đang chờ Facebook đăng xong comment...")
         clock = asyncio.get_running_loop().time
         deadline = clock() + COMMENT_CONFIRM_SECONDS
         saved_since = quiet_since = None
         while clock() < deadline:
-            state = await page.evaluate(COMMENT_PROGRESS_JS, COMMENT_TEXT)
+            state = await page.evaluate(COMMENT_PROGRESS_JS, text)
             now = clock()
             quiet_since = None if state["pending"] else quiet_since or now
             saved_since = None if state["pending"] or state["saved"] <= saved_before else saved_since or now
@@ -697,19 +858,19 @@ class FacebookPostApp:
             await page.wait_for_timeout(500)
         raise RuntimeError(f"Facebook vẫn báo đang viết comment sau {COMMENT_CONFIRM_SECONDS} giây.")
 
-    async def _send_comment(self, page: Page, editor) -> None:
+    async def _send_comment(self, page: Page, editor, text: str) -> None:
         async def ready() -> bool:
             state = await self._comment_state(editor)
             return not state["uploading"] and not state["sendDisabled"]
 
         if not await self._wait_until(page, COMMENT_UPLOAD_SECONDS, ready):
-            raise RuntimeError(f"Ảnh chưa tải xong sau {COMMENT_UPLOAD_SECONDS} giây.")
+            raise RuntimeError(f"Ô bình luận chưa sẵn sàng để gửi sau {COMMENT_UPLOAD_SECONDS} giây.")
         await page.wait_for_timeout(1500)
 
-        saved_before = (await page.evaluate(COMMENT_PROGRESS_JS, COMMENT_TEXT))["saved"]
+        saved_before = (await page.evaluate(COMMENT_PROGRESS_JS, text))["saved"]
 
         async def left_the_box() -> bool:
-            return not await self._text_in_editor(page, COMMENT_TEXT)
+            return not await self._text_in_editor(page, text)
 
         # Facebook silently ignores Enter while it is busy. Pressing again is
         # safe only because the text is still in the box, so nothing was sent.
@@ -721,7 +882,7 @@ class FacebookPostApp:
         else:
             raise RuntimeError("Đã bấm gửi nhiều lần nhưng comment vẫn nằm trong ô nhập.")
 
-        await self._wait_until_comment_saved(page, saved_before)
+        await self._wait_until_comment_saved(page, text, saved_before)
         rejected = page.get_by_text(re.compile(
             r"không thể đăng bình luận|không đăng được bình luận|unable to post comment|couldn.t post comment", re.I
         )).locator("visible=true")
@@ -812,14 +973,9 @@ class FacebookPostApp:
         self,
         page: Page,
         editor,
-        comment_image: str,
+        comment_image: Path,
     ) -> None:
         """Put the image in the comment box through its own file input."""
-        await editor.focus()
-        if not (await self._comment_state(editor))["hasText"]:
-            await editor.press_sequentially(COMMENT_TEXT)
-        if not (await self._comment_state(editor))["hasText"]:
-            raise RuntimeError("Không nhập được chữ vào ô bình luận.")
         before = (await self._comment_state(editor))["attachments"]
 
         async def attached() -> bool:
@@ -1191,13 +1347,13 @@ class FacebookPostApp:
         self.status_var.set("Đã đăng xong cả 2 lượt.")
         messagebox.showinfo("Hoàn tất", "Đã đăng thành công trên 2 group chính và các group chia sẻ kèm theo.")
 
-    def _finish_commenting(self, unattended: bool = False) -> None:
+    def _finish_commenting(self, summary: str, unattended: bool = False) -> None:
         self.progress.stop()
         if unattended:
-            self._report_auto_run(f"Đã tự comment ảnh vào {len(COMMENT_GROUPS)} bài.")
+            self._report_auto_run(f"Đã tự {summary}")
             return
-        self.status_var.set(f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài.")
-        messagebox.showinfo("Hoàn tất", f"Đã comment ảnh vào {len(COMMENT_GROUPS)} bài trong group.")
+        self.status_var.set(f"Đã {summary}")
+        messagebox.showinfo("Hoàn tất", f"Đã {summary}")
 
 
 if __name__ == "__main__":

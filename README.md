@@ -8,19 +8,15 @@ Sau khi bài Facebook đã xử lý xong, chạy chế độ comment:
 .venv\Scripts\python.exe main.py --comment
 ```
 
-Chế độ `--comment` không đăng bài mới và tự bắt đầu luồng comment. Tool mở lần lượt 7 group đã cấu hình, tìm bài mới nhất của tài khoản đang đăng nhập trong mỗi group, rồi comment cùng một ảnh kèm chữ `Đã bay`.
+Chế độ `--comment` không đăng bài mới và tự bắt đầu luồng comment. Tool mở lần lượt 7 group đã cấu hình, tìm bài mới nhất của tài khoản đang đăng nhập trong mỗi group, rồi comment cùng một ảnh kèm chữ `Đã bay`. Nếu folder `Comment` không có ảnh thì tool chỉ comment chữ `up`.
 
-Đặt ảnh comment trong folder `Comment` nằm cùng cấp với folder ảnh chính. Ví dụ, nếu folder ảnh chính là `C:\Users\TEN_USER\Dropbox\FCOnline` thì dùng:
+Ảnh comment lấy từ folder `Comment`, xem phần **Lấy ảnh từ Dropbox**.
 
-```text
-C:\Users\TEN_USER\Dropbox\Comment\
-```
-
-Tool lấy ảnh đầu tiên theo tên file (`.jpg`, `.jpeg`, `.png`, `.webp`) và gắn thẳng vào ô comment. Tool chỉ gửi khi ảnh đã hiện trong ô comment, gửi lại nếu comment vẫn nằm trong ô, và thử lại một lần các group bị lỗi. Mỗi lần chạy dùng một ảnh mới: ảnh đã lên ít nhất một group sẽ bị xóa khỏi folder `Comment`, và nếu còn group lỗi thì tool liệt kê tên các group đó.
+Tool lấy ảnh đầu tiên theo tên file (`.jpg`, `.jpeg`, `.png`, `.webp`) và gắn thẳng vào ô comment. Tool chỉ gửi khi ảnh đã hiện trong ô comment, gửi lại nếu comment vẫn nằm trong ô, và thử lại một lần các group bị lỗi. Mỗi lần chạy dùng một ảnh mới: ảnh đã lên ít nhất một group sẽ bị xóa, và nếu còn group lỗi thì tool liệt kê tên các group đó.
 
 ## Treo app để tự comment
 
-Cứ để cửa sổ app mở: 60 phút sau mỗi lượt đăng hoặc comment, app tự comment một ảnh mới vào các group, lặp lại cho đến khi tắt app. Lượt nào folder `Comment` hết ảnh thì app bỏ qua. Bỏ tick **Treo app** ở cuối cửa sổ nếu không muốn tự comment. Muốn đổi khoảng cách, sửa `AUTO_COMMENT_MINUTES` đầu file `main.py`.
+Cứ để cửa sổ app mở: 60 phút sau mỗi lượt đăng hoặc comment, app tự comment một ảnh mới vào các group, lặp lại cho đến khi tắt app. Lượt nào folder `Comment` hết ảnh thì app comment chữ `up`. Bỏ tick **Treo app** ở cuối cửa sổ nếu không muốn tự comment. Muốn đổi khoảng cách, sửa `AUTO_COMMENT_MINUTES` đầu file `main.py`.
 
 - `.venv\Scripts\python.exe main.py`: mở lên là đăng bài, sau đó cứ 60 phút comment một lượt.
 - `.venv\Scripts\python.exe main.py --comment`: mở lên là comment ngay, sau đó cứ 60 phút một lượt.
@@ -33,7 +29,7 @@ Tool local trên Windows để tạo cùng một bài Facebook trong 2 lượt �
 
 ## Tính năng
 
-- Tự đọc ảnh từ folder Dropbox đã chọn.
+- Tự lấy ảnh từ Dropbox qua internet, hoặc đọc từ folder trên máy.
 - Cho phép từ 1 đến tối đa 80 ảnh cho mỗi bài.
 - Tự mở Chrome và dùng profile đăng nhập riêng của tool.
 - Mở trực tiếp URL của từng group chính, không tìm group qua Facebook Search.
@@ -82,18 +78,27 @@ cd /d C:\facebook-post-tool
 .venv\Scripts\python.exe main.py
 ```
 
-App sẽ tự nạp folder Dropbox đã lưu và bắt đầu luồng đăng. Lần đầu, đăng nhập Facebook và hoàn tất 2FA/checkpoint trực tiếp trong Chrome nếu được yêu cầu.
+App sẽ tự lấy ảnh từ Dropbox và bắt đầu luồng đăng. Lần đầu, đăng nhập Facebook và hoàn tất 2FA/checkpoint trực tiếp trong Chrome nếu được yêu cầu.
 
-## Chọn folder Dropbox
+## Lấy ảnh từ Dropbox
 
-Nếu chưa chọn folder hoặc đổi máy:
+Không cần cài Dropbox. App đọc ảnh qua internet, và xóa ảnh comment trên Dropbox sau khi dùng.
 
-1. Chạy `.venv\Scripts\python.exe main.py`.
-2. Bấm **Đổi folder**.
-3. Chọn folder Dropbox cá nhân `FConline`.
-4. Đảm bảo Dropbox đã đồng bộ ảnh về laptop trước khi chạy đăng bài.
+Làm một lần:
 
-App lưu đường dẫn folder local trong `.facebook_post_settings.json`.
+1. Mở https://www.dropbox.com/developers/apps, bấm **Create app**, chọn **Scoped access** rồi **App folder**, đặt tên bất kỳ. Với **App folder**, app chỉ đụng được vào đúng folder của nó.
+2. Ở tab **Permissions**, tick `files.metadata.read`, `files.content.read`, `files.content.write` rồi bấm **Submit**.
+3. Ở tab **Settings**, sao chép **App key**.
+4. Mở tool. Khi chưa có ảnh, nó tự hiện cửa sổ kết nối (hoặc bấm **Dropbox**). Dán App key, bấm **Mở trang cho phép** rồi bấm Cho phép. Giữ trang có mã đó.
+5. Trên dropbox.com, mục **All files** giờ có folder `Apps/<tên app>` (có thể hiện là `Ứng dụng`). Chuyển 2 folder `FCOnline` và `Comment` vào đó.
+6. Quay lại tool, dán mã rồi bấm **Kết nối**. Nếu báo mã hết hạn thì bấm **Dropbox** và lấy mã mới.
+
+- Ảnh đăng bài được cập nhật trước mỗi lần đăng.
+- Mỗi lượt comment lấy ảnh đầu tiên theo tên trong `Comment`. Ảnh đã lên ít nhất một group thì bị xóa trên Dropbox; xóa nhầm vẫn khôi phục được trong **Deleted files** một thời gian.
+- Nếu lúc đó không xóa được (ví dụ mất mạng), app không dùng lại ảnh đó và xóa ở lượt sau.
+- Thông tin kết nối lưu trong `.facebook_post_settings.json` trên máy, không đưa lên GitHub. Muốn hủy thì vào phần **Connected apps** trong cài đặt Dropbox.
+
+Nếu ảnh có sẵn trên máy thì bấm **Folder máy** để chọn folder ảnh đăng bài. Ảnh comment phải nằm trong folder tên `Comment` ngay bên cạnh.
 
 ## Đồng bộ sang máy khác
 
@@ -109,7 +114,7 @@ py -m venv .venv
 .venv\Scripts\python.exe main.py
 ```
 
-Sau đó chọn lại folder Dropbox `FConline` trên máy mới và đăng nhập Facebook trong Chrome profile của máy đó.
+Sau đó kết nối lại Dropbox trên máy mới (dùng lại App key cũ) và đăng nhập Facebook trong Chrome profile của máy đó.
 
 Không commit các thư mục/file local sau:
 
@@ -118,6 +123,7 @@ Không commit các thư mục/file local sau:
 chrome-profile\\
 .facebook_post_settings.json
 images\\
+dropbox-cache\\
 ```
 
 ## Lưu ý
